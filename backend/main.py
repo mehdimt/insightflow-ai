@@ -97,3 +97,14 @@ def export(key: str):
     df = df.map(safe)
     df.columns = [safe(str(c)) for c in df.columns]
     return StreamingResponse(iter([df.to_csv(index=False)]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=dataset.csv"})
+
+@app.get("/api/datasets/{key}/correlation")
+def correlation(key: str, method: str = Query("pearson", pattern="^(pearson|spearman)$")):
+    df = load(key).select_dtypes(include="number").replace([float("inf"), float("-inf")], float("nan"))
+    if df.shape[1] > 30:
+        raise HTTPException(422, "Correlation supports at most 30 numeric columns")
+    matrix = df.corr(method=method, min_periods=3)
+    valid = df.notna().astype("int64")
+    return {"method": method, "columns": list(df.columns), "rows": len(df),
+            "values": [[float(v) if pd.notna(v) and math.isfinite(v) else None for v in row] for row in matrix.to_numpy()],
+            "counts": (valid.T @ valid).to_numpy().tolist()}
