@@ -1,5 +1,10 @@
 from io import BytesIO
 import math
+import os
+import uuid
+import re
+from pathlib import Path
+from fastapi import Query
 import pandas as pd
 import duckdb
 from fastapi import FastAPI, UploadFile, HTTPException
@@ -24,19 +29,66 @@ def profile(df):
                            for c in df.select_dtypes(include="number").columns}}
 
 @app.post("/api/profile")
-async def upload(file: UploadFile):
-    raw = await file.read(LIMIT + 1)
+def upload(file: UploadFile):
+    raw = file.file.read(LIMIT + 1)
     if len(raw) > LIMIT:
         raise HTTPException(413, "File exceeds 5 MiB")
     name = (file.filename or "").lower()
-    if not name.endswith(".csv"):
-        raise HTTPException(415, "Only CSV is supported in this initial slice")
+    if not name.endswith((".csv", ".xlsx")):
+        raise HTTPException(415, "Use CSV or XLSX")
     try:
-        df = pd.read_csv(BytesIO(raw), nrows=100001)
-    except (ValueError, UnicodeError) as exc:
+        df = (pd.read_excel(BytesIO(raw), nrows=100001) if name.endswith(".xlsx") else pd.read_csv(BytesIO(raw), nrows=100001))
+    except (ValueError, UnicodeError, OSError) as exc:
         raise HTTPException(422, "Invalid CSV") from exc
-    return profile(df)
+    result = profile(df)
+    result["id"] = store(df)
+    return result
 
 @app.get("/api/demo")
 def demo():
     return profile(pd.DataFrame({"month": ["Jan","Feb","Mar","Apr"], "sales": [120,150,135,180]}))
+
+# Local single-user storage; do not expose this service publicly without authentication.
+ROOT = Path(os.environ.get("INSIGHTFLOW_DATA", "./data"))
+def store(df):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    key = uuid.uuid4().hex
+    with duckdb.connect(str(ROOT / (key + ".duckdb"))) as con:
+        con.register("incoming", df)
+        con.execute("CREATE TABLE dataset AS SELECT * FROM incoming")
+    return key
+
+def load(key):
+    if not re.fullmatch(r"[a-f0-9]{32}", key):
+        raise HTTPException(404, "Dataset not found")
+    path = ROOT / (key + ".duckdb")
+    if not path.is_file():
+        raise HTTPException(404, "Dataset not found")
+    with duckdb.connect(str(path), read_only=True) as con:
+        return con.execute("SELECT * FROM dataset").df()
+
+@app.get("/api/datasets")
+def datasets():
+    return [{"id": p.stem} for p in sorted(ROOT.glob("*.duckdb")) if re.fullmatch(r"[a-f0-9]{32}", p.stem)]
+
+@app.get("/api/datasets/{key}")
+def retrieve(key: str):
+    return {"id": key, **profile(load(key))}
+
+@app.get("/api/datasets/{key}/rows")
+def rows(key: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), search: str = Query("", max_length=200)):
+    df = load(key)
+    if search:
+        mask = df.astype(str).apply(lambda c: c.str.contains(search, case=False, regex=False)).any(axis=1)
+        df = df[mask]
+    page = df.iloc[offset:offset+limit].replace([float("inf"), float("-inf")], None)
+    return {"total": len(df), "rows": page.astype(object).where(pd.notna(page), None).to_dict("records")}
+
+@app.get("/api/datasets/{key}/export")
+def export(key: str):
+    df = load(key)
+    def safe(v):
+        return "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
+    df = df.map(safe)
+    df.columns = [safe(str(c)) for c in df.columns]
+    return StreamingResponse(iter([df.to_csv(index=False)]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=dataset.csv"})
