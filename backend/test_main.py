@@ -32,3 +32,16 @@ def test_persistence_search_export(tmp_path, monkeypatch):
 
 def test_invalid_dataset_id():
     assert client.get("/api/datasets/not-a-uuid").status_code == 404
+
+def test_correlation_reference(tmp_path, monkeypatch):
+    import main
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    response = client.post("/api/profile", files={"file": ("sample.csv", b"x,y,z\n1,2,5\n2,4,5\n3,6,5\n4,8,5\n")})
+    assert response.status_code == 200
+    key = response.json()["id"]
+    for method in ("pearson", "spearman"):
+        result = client.get(f"/api/datasets/{key}/correlation", params={"method":method}).json()
+        assert abs(result["values"][0][1] - 1) < 1e-10
+        assert result["values"][0][2] is None
+        assert result["counts"][0][1] == 4
+    assert client.get(f"/api/datasets/{key}/correlation?method=invalid").status_code == 422
