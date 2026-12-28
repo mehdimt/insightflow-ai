@@ -77,12 +77,17 @@ def retrieve(key: str):
 
 @app.get("/api/datasets/{key}/rows")
 def rows(key: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), search: str = Query("", max_length=200)):
-    df = load(key)
-    if search:
-        mask = df.astype(str).apply(lambda c: c.str.contains(search, case=False, regex=False)).any(axis=1)
-        df = df[mask]
-    page = df.iloc[offset:offset+limit].replace([float("inf"), float("-inf")], None)
-    return {"total": len(df), "rows": page.astype(object).where(pd.notna(page), None).to_dict("records")}
+    if not re.fullmatch(r"[a-f0-9]{32}", key) or not (ROOT / (key + ".duckdb")).is_file():
+        raise HTTPException(404, "Dataset not found")
+    with duckdb.connect(str(ROOT / (key + ".duckdb")), read_only=True) as con:
+        names = [r[0] for r in con.execute("DESCRIBE dataset").fetchall()]
+        quote = lambda name: '"' + name.replace('"', '""') + '"'
+        where = " WHERE " + " OR ".join("contains(lower(CAST(" + quote(n) + " AS VARCHAR)), lower(?))" for n in names) if search else ""
+        args = [search] * len(names) if search else []
+        total = con.execute("SELECT count(*) FROM dataset" + where, args).fetchone()[0]
+        page = con.execute("SELECT * FROM dataset" + where + " ORDER BY rowid LIMIT ? OFFSET ?", args + [limit, offset]).df()
+    page = page.replace([float("inf"), float("-inf")], None)
+    return {"total": total, "rows": page.astype(object).where(pd.notna(page), None).to_dict("records")}
 
 @app.get("/api/datasets/{key}/export")
 def export(key: str):
