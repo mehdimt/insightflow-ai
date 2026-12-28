@@ -108,3 +108,9 @@ def correlation(key: str, method: str = Query("pearson", pattern="^(pearson|spea
     return {"method": method, "columns": list(df.columns), "rows": len(df),
             "values": [[float(v) if pd.notna(v) and math.isfinite(v) else None for v in row] for row in matrix.to_numpy()],
             "counts": (valid.T @ valid).to_numpy().tolist()}
+
+from predictive import Experiment, train
+
+@app.post("/api/datasets/{key}/experiments")
+def experiment(key: str, request: Experiment):
+    return train(load(key), request)
