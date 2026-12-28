@@ -114,3 +114,26 @@ from predictive import Experiment, train
 @app.post("/api/datasets/{key}/experiments")
 def experiment(key: str, request: Experiment):
     return train(load(key), request)
+
+from pydantic import BaseModel, Field
+
+class AnalystQuestion(BaseModel):
+    question: str = Field(min_length=1,max_length=300)
+
+@app.post("/api/datasets/{key}/analyst")
+def analyst(key: str, request: AnalystQuestion):
+    df=load(key)
+    q=request.question.strip().lower().rstrip("?")
+    if q in ("summary","summarize dataset","summarize this dataset"):
+        return {"answer":f"Dataset contains {len(df)} rows and {len(df.columns)} columns.","evidence":{"rows":len(df),"columns":len(df.columns),"duplicates":int(df.duplicated().sum())}}
+    if q in ("missing values","show missing values","which columns have missing values"):
+        return {"answer":"Missing observations by column.","evidence":{str(k):int(v) for k,v in df.isna().sum().items()}}
+    for prefix,operation in [("highest ","max"),("lowest ","min"),("mean ","mean")]:
+        if q.startswith(prefix):
+            matches=[c for c in df.columns if str(c).lower()==q[len(prefix):]]
+            if len(matches)!=1 or not pd.api.types.is_numeric_dtype(df[matches[0]]):
+                raise HTTPException(422,"Select an unambiguous numeric column")
+            values=df[matches[0]].replace([float("inf"),float("-inf")],float("nan")).dropna()
+            value=float(getattr(values,operation)()) if len(values) else None
+            return {"answer":f"{operation} of {matches[0]}","evidence":{"value":value,"valid_rows":len(values)}}
+    raise HTTPException(422,"Unsupported question. Try summary, missing values, highest COLUMN, lowest COLUMN, or mean COLUMN.")
