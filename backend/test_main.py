@@ -45,3 +45,19 @@ def test_correlation_reference(tmp_path, monkeypatch):
         assert result["values"][0][2] is None
         assert result["counts"][0][1] == 4
     assert client.get(f"/api/datasets/{key}/correlation?method=invalid").status_code == 422
+
+def test_predictive_models(tmp_path, monkeypatch):
+    import main
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    raw = ("x,y,label\n" + "\n".join(f"{i},{3*i+2},{'high' if i>=40 else 'low'}" for i in range(80))).encode()
+    key = client.post("/api/profile",files={"file":("training.csv",raw)}).json()["id"]
+    url = f"/api/datasets/{key}/experiments"
+    for task,target,metric in [("regression","y","mae"),("classification","label","accuracy")]:
+        response = client.post(url,json={"task":task,"target":target,"features":["x"]})
+        assert response.status_code == 200
+        result=response.json()
+        assert result["train_rows"]==60 and result["test_rows"]==20
+        model=result["results"][result["selected"]]["metrics"][metric]
+        baseline=result["results"]["baseline"]["metrics"][metric]
+        assert model < baseline if task=="regression" else model > baseline
+    assert client.post(url,json={"task":"regression","target":"y","features":["y"]}).status_code==422
